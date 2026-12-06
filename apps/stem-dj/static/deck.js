@@ -1,14 +1,16 @@
 // Deck — 덱 하나의 오디오 그래프·재생 상태·플래터/파형 뷰
 import { $, log, fmtTime, playbackSupportHint, setBpmCache } from "./util.js";
 import { estimateBpm, makePeaks, sliceFrames } from "./analysis.js";
-import { computeStemGains, loopWrapPosition, clampSeek } from "./deck-logic.js";
+import {
+  computeStemGains, loopWrapPosition, computeLoopBounds, clampSeek, leavesLoop, filterSettings, driftedIndexes,
+} from "./deck-logic.js";
 import { applyAudioParamTarget, audioParamTarget, percentToUnitTarget } from "./audio-params.js";
 import {
   loopAwareSeekTarget,
   scratchGrainMetadata,
   scratchSliceMetadata,
 } from "./platter-logic.js";
-import { formatStemJobStatus, stemReadinessLabel } from "./ui-state.js";
+import { formatStemJobStatus, stemReadinessLabel, stemActionLabel } from "./ui-state.js";
 import { audioCtx, masterGain, ensureAudio } from "./audio-engine.js";
 import { createImpulse, FlangerNode, PhaserNode } from "./fx.js";
 import { drawWaveCanvas } from "./waveform.js";
@@ -19,6 +21,7 @@ const STEM_LABELS = { vocals: "Vocal", drums: "Drums", bass: "Bass", other: "Oth
 
 const STEM_POLL_INTERVAL_MS = 2500;
 const STEM_POLL_MAX_FAILURES = 5;
+const MAX_ANALYZE_SECONDS = 15 * 60;
 
 let bitcrusherModuleLoaded = false;
 
@@ -56,11 +59,44 @@ export class Deck {
     this.stemJobRunning = false;
     this.stemPollTimer = null;
     this.stemPollGen = 0;
+    this.loadGen = 0;
     this.buildStemControls();
     this.bindControls();
     this.drawPlatter();
     this.drawWave();
     this.drawZoomWave();
+  }
+
+  // 분리 진행 여부에 따라 버튼 문구를 바꾼다(진행 중에 누르면 취소).
+  get stemJobRunning() {
+    return this._stemJobRunning;
+  }
+
+  set stemJobRunning(running) {
+    this._stemJobRunning = running;
+    if (!running) this.stemJobId = null;
+    this.updateStemUi();
+  }
+
+  updateStemUi() {
+    const button = $(`stem${this.id}`);
+    if (button) {
+      button.textContent = stemActionLabel({ running: this._stemJobRunning, mode: this.mode });
+      button.classList.toggle("active", !this._stemJobRunning && this.mode === "stems");
+    }
+    const wrap = $(`stems${this.id}`);
+    if (!wrap) return;
+    const stemsActive = this.mode === "stems";
+    wrap.dataset.mode = this.mode;
+    wrap.querySelectorAll("input, button").forEach((ctrl) => {
+      ctrl.disabled = !stemsActive;
+    });
+    wrap.querySelectorAll("[data-stem-mute]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(Boolean(this.stemState.mutes[btn.dataset.stemMute])));
+    });
+    wrap.querySelectorAll("[data-stem-solo]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(Boolean(this.stemState.solos[btn.dataset.stemSolo])));
+    });
   }
 
   async initGraph() {
@@ -91,6 +127,8 @@ export class Deck {
     this.reverbWet = audioCtx.createGain();
     this.reverbWet.gain.value = 0;
     this.deckGain = audioCtx.createGain();
+    this.chanGain = audioCtx.createGain();
+    this.chanGain.gain.value = 1;
 
     this.deckInput.connect(this.low);
     this.low.connect(this.mid);
@@ -100,10 +138,10 @@ export class Deck {
     this.delay.connect(this.feedback);
     this.feedback.connect(this.delay);
     this.delay.connect(this.echoWet);
-    this.echoWet.connect(this.deckGain);
+    this.echoWet.connect(this.chanGain);  // 채널 볼륨을 내리면 에코·리버브도 함께 줄어든다
     this.filter.connect(this.reverb);
     this.reverb.connect(this.reverbWet);
-    this.reverbWet.connect(this.deckGain);
+    this.reverbWet.connect(this.chanGain);
     // 새 FX 체인: filter → flanger → phaser → bitcrusher → deckGain
     this.flanger = new FlangerNode(audioCtx);
     this.phaser = new PhaserNode(audioCtx);
@@ -121,8 +159,6 @@ export class Deck {
     this.filter.connect(this.flanger.input);
     this.flanger.output.connect(this.phaser.input);
     this.phaser.output.connect(this.bitcrusher);
-    this.chanGain = audioCtx.createGain();
-    this.chanGain.gain.value = 1;
     this.bitcrusher.connect(this.chanGain);
     this.chanGain.connect(this.deckGain);
     this.deckGain.connect(masterGain);
@@ -137,7 +173,7 @@ export class Deck {
         this.pause();
         $(`cue${this.id}`).classList.add("active");
       } else {
-        this.jumpTo(this.mainCue ?? 0);
+        this.seekByUser(this.mainCue ?? 0);
       }
     });
     $(`stem${this.id}`).addEventListener("click", () => splitStems(this));
@@ -164,17 +200,8 @@ export class Deck {
     });
     $(`filter${this.id}`).addEventListener("input", (e) => {
       if (!this.filter) return;
-      const value = Number(e.target.value);
-      let frequency = 1200;
-      if (value === 0) {
-        this.filter.type = "allpass";
-      } else if (value < 0) {
-        this.filter.type = "lowpass";
-        frequency = 220 + (100 + value) * 72;
-      } else {
-        this.filter.type = "highpass";
-        frequency = 80 + value * 38;
-      }
+      const { type, frequency } = filterSettings(Number(e.target.value));
+      this.filter.type = type;
       applyAudioParamTarget(this.filter.frequency, audioParamTarget(frequency, { min: 20, max: 20000, now: now() }));
     });
     $(`echo${this.id}`).addEventListener("input", (e) => {
@@ -227,7 +254,7 @@ export class Deck {
       this.cues[i] = this.currentTime();
       log(`Deck ${this.id} Hot Cue ${i + 1} set at ${fmtTime(this.cues[i])}`);
     } else {
-      this.jumpTo(this.cues[i]);
+      this.seekByUser(this.cues[i]);
     }
     this.refreshCueButtons();
   }
@@ -266,6 +293,7 @@ export class Deck {
       btn.addEventListener("click", () => {
         btn.classList.toggle("active");
         this.stemState.mutes[btn.dataset.stemMute] = btn.classList.contains("active");
+        this.updateStemUi();
         this.applyStemGains();
       });
     });
@@ -273,13 +301,18 @@ export class Deck {
       btn.addEventListener("click", () => {
         btn.classList.toggle("active");
         this.stemState.solos[btn.dataset.stemSolo] = btn.classList.contains("active");
+        this.updateStemUi();
         this.applyStemGains();
       });
     });
+    this.updateStemUi();
   }
 
   async loadMix(track) {
+    // 로드 세대 토큰: 대기 중 더 최근 로드가 들어오면 이 로드와 그 분석 결과를 버린다.
+    const gen = ++this.loadGen;
     await this.initGraph();
+    if (gen !== this.loadGen) return;
     cancelStemPoll(this);
     this.stop();
     this.disconnectSources();
@@ -287,35 +320,79 @@ export class Deck {
     this.mode = "mix";
     this.elements = { mix: this.createElement(track.url, track.filename || track.title || "") };
     this.connectElement("mix", this.elements.mix);
+    this.updateStemUi();
     this.updateTitle(track.title || track.filename || "Untitled");
     this.audioBuffer = null;
     this.wavePeaks = [];
+    this.zoomPeaks = [];
     this.bpm = null;
     $(`bpm${this.id}`).textContent = "BPM --";
     this.clearLoop(true);
-    this.elements.mix.addEventListener("loadedmetadata", () => {
-      $(`duration${this.id}`).textContent = fmtTime(this.elements.mix.duration);
+    this.cues = [null, null, null, null];
+    this.mainCue = null;
+    $(`cue${this.id}`).classList.remove("active");
+    this.refreshCueButtons();
+    const mix = this.elements.mix;
+    mix.addEventListener("loadedmetadata", () => {
+      $(`duration${this.id}`).textContent = fmtTime(mix.duration);
+      if (gen !== this.loadGen) return;
+      if (this.loopBeats > 0 && this.loopEnd > mix.duration) {
+        const clamped = computeLoopBounds(this.loopStart, this.loopBeats, this.bpm, mix.duration);
+        this.loopStart = clamped.loopStart;
+        this.loopEnd = clamped.loopEnd;
+        this.updateLoopUi();
+      }
+      // 분석은 곡 전체를 메모리에 풀어 놓으므로(5분에 약 100MB) 아주 긴 파일은 생략한다.
+      if (!(mix.duration <= MAX_ANALYZE_SECONDS)) {
+        log(`Deck ${this.id}: ${MAX_ANALYZE_SECONDS / 60}분을 넘는 곡은 파형·BPM 분석을 생략합니다.`);
+        return;
+      }
+      this.analyze(track, gen).catch((err) => log(`Deck ${this.id} waveform 분석 실패: ${err.message}`));
     }, { once: true });
     log(`Deck ${this.id} loaded: ${track.title || track.filename}`);
-    this.analyze(track.url).catch((err) => log(`Deck ${this.id} waveform 분석 실패: ${err.message}`));
   }
 
   async loadStems(stems) {
+    const trackGen = this.loadGen;
     await this.initGraph();
+    if (this.loadGen !== trackGen) return;
     const at = this.currentTime();
     const wasPlaying = this.isPlaying();
     this.stop();
     this.disconnectSources();
-    this.mode = "stems";
-    this.elements = {};
+    const nextElements = {};
     for (const name of STEMS) {
-      this.elements[name] = this.createElement(stems[name], `${name}.wav`);
-      this.connectElement(name, this.elements[name]);
-      this.elements[name].currentTime = at;
+      nextElements[name] = this.createElement(stems[name], `${name}.wav`);
+      this.connectElement(name, nextElements[name]);
     }
+    this.mode = "stems";
+    this.elements = nextElements;
+    this.updateStemUi();
     this.applyStemGains();
-    if (wasPlaying) await this.play();
+    await Promise.all(STEMS.map((name) => applyInitialPosition(nextElements[name], at)));
+    if (this.loadGen !== trackGen || this.elements !== nextElements) return;
+    if (wasPlaying) await this.play(at);
     log(`Deck ${this.id} stem mode ready`);
+  }
+
+  async switchToMix() {
+    if (!this.track || this.mode === "mix") return;
+    const trackGen = this.loadGen;
+    await this.initGraph();
+    if (this.loadGen !== trackGen) return;
+    const at = this.currentTime();
+    const wasPlaying = this.isPlaying();
+    this.stop();
+    this.disconnectSources();
+    const mix = this.createElement(this.track.url, this.track.filename || this.track.title || "");
+    this.connectElement("mix", mix);
+    this.mode = "mix";
+    this.elements = { mix };
+    this.updateStemUi();
+    await applyInitialPosition(mix, at);
+    if (this.loadGen !== trackGen || this.elements.mix !== mix) return;
+    if (wasPlaying) await this.play(at);
+    log(`Deck ${this.id} original mix ready`);
   }
 
   createElement(url, filename = "") {
@@ -325,6 +402,15 @@ export class Deck {
     el.addEventListener("error", () => {
       const reason = el.error?.message || "unsupported file";
       log(`Deck ${this.id} 재생 불가: ${filename || "audio file"} | ${reason}. ${playbackSupportHint(filename)}`);
+    });
+    el.addEventListener("ended", () => {
+      if (el !== this.primaryElement()) return;
+      if (this.loopEnd > this.loopStart) {
+        this.jumpTo(this.loopStart);
+        this.play(this.loopStart);
+        return;
+      }
+      $(`play${this.id}`).textContent = "Play";
     });
     return el;
   }
@@ -341,7 +427,8 @@ export class Deck {
 
   disconnectSources() {
     Object.values(this.elements).forEach((el) => {
-      try { el.pause(); } catch {}
+      // src를 비워야 브라우저가 버퍼와 서버 연결을 바로 놓는다.
+      try { el.pause(); el.removeAttribute("src"); el.load(); } catch {}
     });
     Object.values(this.sources).forEach((node) => {
       try { node.disconnect(); } catch {}
@@ -361,16 +448,16 @@ export class Deck {
     return this.elements.mix || this.elements.vocals || this.activeElements()[0] || null;
   }
 
-  async play() {
+  async play(startAt = null) {
     if (!this.activeElements().length) {
       log(`Deck ${this.id}에 로드된 곡이 없습니다.`);
       return;
     }
     await ensureAudio();
     if (audioCtx.state === "suspended") await audioCtx.resume();
-    const time = this.currentTime();
+    const time = startAt !== null ? clampSeek(startAt, this.duration()) : this.currentTime();
     const results = await Promise.all(this.activeElements().map((el) => {
-      el.currentTime = time;
+      try { el.currentTime = time; } catch {}
       el.playbackRate = this.playbackRate || 1;
       return el.play().then(() => true).catch((err) => {
         log(`Deck ${this.id} 재생 실패: ${err.message}`);
@@ -396,7 +483,7 @@ export class Deck {
 
   isPlaying() {
     const el = this.primaryElement();
-    return !!el && !el.paused;
+    return !!el && !el.paused && !el.ended;  // 끝까지 재생되면 paused는 false로 남는다
   }
 
   currentTime() {
@@ -412,6 +499,12 @@ export class Deck {
     this.activeElements().forEach((el) => el.currentTime = safe);
   }
 
+  // 사용자가 직접 이동할 때: 목적지가 루프 밖이면 루프를 푼다(루프 안으로 되감기지 않게).
+  seekByUser(time) {
+    if (leavesLoop(time, this.loopStart, this.loopEnd)) this.clearLoop();
+    this.jumpTo(time);
+  }
+
   updateTitle(title) {
     $(`title${this.id}`).textContent = title;
   }
@@ -425,21 +518,24 @@ export class Deck {
     });
   }
 
-  async analyze(url) {
+  async analyze(track, gen) {
     try {
-      const response = await fetch(url);
+      const response = await fetch(track.url);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const buffer = await response.arrayBuffer();
-      const audio = await audioCtx.decodeAudioData(buffer.slice(0));
+      const audio = await audioCtx.decodeAudioData(buffer);
+      if (gen !== this.loadGen) return;  // 분석 중 다른 곡이 로드됨
       this.audioBuffer = audio;
       const samples = audio.getChannelData(0);
       this.wavePeaks = makePeaks(samples, 1200);
       this.zoomPeaks = makePeaks(samples, 6000);
       this.bpm = estimateBpm(samples, audio.sampleRate);
       $(`bpm${this.id}`).textContent = this.bpm ? `BPM ${this.bpm}` : "BPM --";
-      if (this.track?.id && this.bpm) setBpmCache(this.track.id, this.bpm);
+      if (track.id && this.bpm) setBpmCache(track.id, this.bpm);
       this.drawWave();
       this.drawZoomWave();
     } catch (err) {
+      if (gen !== this.loadGen) return;
       this.wavePeaks = [];
       this.zoomPeaks = [];
       this.bpm = null;
@@ -455,9 +551,18 @@ export class Deck {
       this.clearLoop();
       return;
     }
-    const bpm = this.bpm || 120;
-    this.loopStart = this.currentTime();
-    this.loopEnd = this.loopStart + (60 / bpm) * this.loopBeats;
+    const { loopStart, loopEnd } = computeLoopBounds(
+      this.currentTime(),
+      this.loopBeats,
+      this.bpm,
+      this.duration(),
+    );
+    if (!loopEnd) {
+      this.clearLoop();
+      return;
+    }
+    this.loopStart = loopStart;
+    this.loopEnd = loopEnd;
     this.updateLoopUi();
     this.drawWave();
     this.drawZoomWave();
@@ -486,14 +591,32 @@ export class Deck {
     });
   }
 
-  tick(now = performance.now()) {
+  // 루프 끝을 넘으면 되감는다. 백그라운드 탭에서도 돌도록 rAF가 아닌 타이머(app.js)에서 호출한다.
+  checkLoop() {
     const el = this.primaryElement();
     if (!el) return;
     const wrapped = loopWrapPosition(el.currentTime, this.loopStart, this.loopEnd);
     if (wrapped !== null) this.jumpTo(wrapped);
+  }
+
+  // stem 4개는 각자 재생되므로 조금씩 어긋날 수 있다. 기준(첫 stem)에서 벗어난 것만 다시 맞춘다.
+  resyncStems() {
+    if (this.mode !== "stems" || !this.isPlaying() || this.dragging) return;
+    const els = this.activeElements();
+    driftedIndexes(els.map((el) => el.currentTime)).forEach((i) => {
+      els[i].currentTime = els[0].currentTime;
+    });
+  }
+
+  tick(now = performance.now()) {
+    const el = this.primaryElement();
+    if (!el) return;
     $(`time${this.id}`).textContent = fmtTime(el.currentTime);
     $(`duration${this.id}`).textContent = fmtTime(el.duration);
-    this.rotation += this.isPlaying() ? 0.03 * (this.playbackRate || 1) : 0;
+    // 화면 주사율과 무관하게 같은 속도로 돌도록 지난 시간(60Hz 기준 프레임 수)만큼 회전시킨다.
+    const frames = Math.min(6, (now - (this.lastTickAt || now)) / (1000 / 60));
+    this.lastTickAt = now;
+    this.rotation += this.isPlaying() ? 0.03 * (this.playbackRate || 1) * frames : 0;
     if (this.isPlaying() || this.dragging || now - this.lastPlatterDrawAt > 500) {
       this.drawPlatter();
       this.lastPlatterDrawAt = now;
@@ -641,9 +764,11 @@ export class Deck {
     const env = audioCtx.createGain();
     source.buffer = slice;
     source.playbackRate.value = grain.playbackRate;
+    // 재생 속도가 빠르면 조각이 일찍 끝나므로 페이드를 실제 재생 길이에 맞춘다(절단 클릭 방지).
+    const playTime = grain.duration / grain.playbackRate;
     env.gain.setValueAtTime(0.0001, now);
-    env.gain.exponentialRampToValueAtTime(0.85, now + 0.008);
-    env.gain.exponentialRampToValueAtTime(0.0001, now + grain.duration * 0.9);
+    env.gain.exponentialRampToValueAtTime(0.85, now + Math.min(0.008, playTime * 0.3));
+    env.gain.exponentialRampToValueAtTime(0.0001, now + playTime * 0.9);
     source.connect(env);
     env.connect(this.deckInput);
     source.addEventListener("ended", () => {
@@ -651,7 +776,7 @@ export class Deck {
       env.disconnect();
     }, { once: true });
     source.start(now);
-    source.stop(now + grain.duration + 0.02);
+    source.stop(now + playTime + 0.02);
   }
 }
 
@@ -670,13 +795,40 @@ function makeScratchSlice(buffer, start, duration, reverse) {
   return out;
 }
 
+function applyInitialPosition(el, time) {
+  const target = Number.isFinite(time) && time > 0 ? time : 0;
+  if (target <= 0) return Promise.resolve();
+  if (el.readyState >= 1) {
+    try { el.currentTime = clampSeek(target, el.duration); } catch {}
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { el.currentTime = clampSeek(target, el.duration); } catch {}
+      resolve();
+    };
+    const timer = setTimeout(finish, 1500);
+    el.addEventListener("loadedmetadata", finish, { once: true });
+    el.addEventListener("error", finish, { once: true });
+  });
+}
+
 export async function splitStems(deck) {
-  if (!deck.track?.id) {
-    log("Stem Split은 라이브러리 폴더의 곡에서만 실행됩니다.");
+  if (deck.stemJobRunning) {
+    if (deck.stemJobId) await cancelStemJob(deck);
+    else log(`Deck ${deck.id}: stem split is already running.`);  // 아직 시작 요청 중
     return;
   }
-  if (deck.stemJobRunning) {
-    log(`Deck ${deck.id}: stem split is already running.`);
+  if (deck.mode === "stems") {
+    await deck.switchToMix();
+    return;
+  }
+  if (!deck.track?.id) {
+    log("Stem Split은 라이브러리 폴더의 곡에서만 실행됩니다.");
     return;
   }
   deck.stemJobRunning = true;
@@ -707,11 +859,26 @@ export async function splitStems(deck) {
       return;
     }
     log(`Deck ${deck.id} stem job ${started.status}`);  // 같은 곡의 기존 작업이면 running
+    deck.stemJobId = started.job;
     pollStemJob(deck, started.job);
   } catch (err) {
     if (deck.stemPollGen !== gen) return;
     deck.stemJobRunning = false;
     log(`Deck ${deck.id} stem split failed: ${err.message}`);
+  }
+}
+
+// 서버에 작업 취소를 요청한다. 결과(취소됨)는 폴링이 받아 처리한다.
+async function cancelStemJob(deck) {
+  try {
+    await fetch("/api/stems/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ job: deck.stemJobId }),
+    });
+    log(`Deck ${deck.id}: stem 분리 취소를 요청했습니다.`);
+  } catch (err) {
+    log(`Deck ${deck.id} stem 취소 실패: ${err.message}`);
   }
 }
 
@@ -727,6 +894,7 @@ function cancelStemPoll(deck) {
 function pollStemJob(deck, job) {
   const gen = deck.stemPollGen;
   let failures = 0;
+  let lastStatusText = "";
   const poll = async () => {
     deck.stemPollTimer = null;
     let state;
@@ -746,7 +914,9 @@ function pollStemJob(deck, job) {
       return;
     }
     if (deck.stemPollGen !== gen) return;
-    log(formatStemJobStatus(state));
+    const statusText = formatStemJobStatus(state);
+    if (statusText !== lastStatusText) log(statusText);  // 폴링마다 같은 문구를 반복 기록하지 않는다
+    lastStatusText = statusText;
     if (state.status === "done") {
       deck.stemJobRunning = false;
       try {

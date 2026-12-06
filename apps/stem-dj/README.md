@@ -5,7 +5,7 @@
 ## 실행
 
 ```powershell
-cd C:\Users\<사용자>\workspace\apps\stem-dj
+Set-Location -LiteralPath "D:\Ai 산출물\stem-dj"
 python server.py
 ```
 
@@ -16,7 +16,7 @@ python server.py
 기본 폴더:
 
 ```text
-C:\Users\<사용자>\Music\DJ Library
+C:\Users\<USER>\Music\DJ Library
 ```
 
 지원 확장자:
@@ -64,7 +64,7 @@ ffmpeg
 분리 결과는 아래 폴더에 캐시됩니다.
 
 ```text
-C:\Users\<사용자>\Music\DJ Library\.stems
+C:\Users\<USER>\Music\DJ Library\.stems
 ```
 
 본인이 이용 권한을 가진 음원만 처리하세요.
@@ -74,7 +74,7 @@ C:\Users\<사용자>\Music\DJ Library\.stems
 Python 3.11이 설치되어 있으면 아래 스크립트로 앱 전용 Demucs 가상환경을 만들 수 있습니다.
 
 ```powershell
-cd C:\Users\<사용자>\workspace\apps\stem-dj
+Set-Location -LiteralPath "D:\Ai 산출물\stem-dj"
 .\setup-demucs.ps1
 ```
 
@@ -96,6 +96,6 @@ py -3.11 --version
 환경 진단:
 
 ```powershell
-cd C:\Users\<사용자>\workspace\apps\stem-dj
+Set-Location -LiteralPath "D:\Ai 산출물\stem-dj"
 .\diagnose.ps1
 ```

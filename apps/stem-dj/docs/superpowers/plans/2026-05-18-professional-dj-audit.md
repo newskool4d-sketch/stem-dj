@@ -38,7 +38,7 @@
 Run:
 
 ```bash
-git -C "C:/Users/<사용자>/workspace/apps/stem-dj" status --short
+git -C "C:/Users/<USER>/workspace/apps/stem-dj" status --short
 ```
 
 Expected:
@@ -52,7 +52,7 @@ Expected:
 Run:
 
 ```bash
-python -m py_compile "C:/Users/<사용자>/workspace/apps/stem-dj/server.py"
+python -m py_compile "C:/Users/<USER>/workspace/apps/stem-dj/server.py"
 ```
 
 Expected:
@@ -65,8 +65,8 @@ Expected:
 Run:
 
 ```bash
-node --check "C:/Users/<사용자>/workspace/apps/stem-dj/static/app.js"
-node --check "C:/Users/<사용자>/workspace/apps/stem-dj/static/bitcrusher-processor.js"
+node --check "C:/Users/<USER>/workspace/apps/stem-dj/static/app.js"
+node --check "C:/Users/<USER>/workspace/apps/stem-dj/static/bitcrusher-processor.js"
 ```
 
 Expected:
@@ -81,7 +81,7 @@ If `node` is not installed, record that parse check is skipped and rely on brows
 Run:
 
 ```bash
-python "C:/Users/<사용자>/workspace/apps/stem-dj/server.py"
+python "C:/Users/<USER>/workspace/apps/stem-dj/server.py"
 ```
 
 Expected:
@@ -390,9 +390,9 @@ Expected:
 Run:
 
 ```bash
-python -m py_compile "C:/Users/<사용자>/workspace/apps/stem-dj/server.py"
-node --check "C:/Users/<사용자>/workspace/apps/stem-dj/static/app.js"
-node --check "C:/Users/<사용자>/workspace/apps/stem-dj/static/bitcrusher-processor.js"
+python -m py_compile "C:/Users/<USER>/workspace/apps/stem-dj/server.py"
+node --check "C:/Users/<USER>/workspace/apps/stem-dj/static/app.js"
+node --check "C:/Users/<USER>/workspace/apps/stem-dj/static/bitcrusher-processor.js"
 ```
 
 Expected:
@@ -416,7 +416,7 @@ If the server is still running, hard-refresh the browser.
 If the server stopped, run:
 
 ```bash
-python "C:/Users/<사용자>/workspace/apps/stem-dj/server.py"
+python "C:/Users/<USER>/workspace/apps/stem-dj/server.py"
 ```
 
 Expected:

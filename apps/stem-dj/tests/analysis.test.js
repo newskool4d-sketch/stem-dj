@@ -72,3 +72,24 @@ test("sliceFrames pads with zeros past the end of source", () => {
   const out = sliceFrames(src, 1, 4, false);
   assert.deepEqual(Array.from(out), [2, 3, 0, 0]);
 });
+
+test("estimateBpm resolves tempo to within ±0.3 BPM", () => {
+  for (const target of [90, 100, 125, 128, 150, 170]) {
+    const bpm = estimateBpm(clickTrack(target, 60), SAMPLE_RATE);
+    assert.ok(Math.abs(bpm - target) <= 0.3, `expected ~${target}, got ${bpm}`);
+  }
+});
+
+test("estimateBpm reads a fast track at full tempo, not half (174 stays ~174)", () => {
+  const bpm = estimateBpm(clickTrack(174, 60), SAMPLE_RATE);
+  assert.ok(Math.abs(bpm - 174) <= 0.5, `expected ~174, got ${bpm}`);
+});
+
+test("estimateBpm keeps a slow track with quiet off-beats at its own tempo (87 stays ~87)", () => {
+  const samples = clickTrack(87, 60);
+  const offbeat = clickTrack(87, 60);
+  const shift = Math.round((60 / 87 / 2) * SAMPLE_RATE);
+  for (let i = shift; i < samples.length; i++) samples[i] += offbeat[i - shift] * 0.5;
+  const bpm = estimateBpm(samples, SAMPLE_RATE);
+  assert.ok(Math.abs(bpm - 87) <= 0.5, `expected ~87, got ${bpm}`);
+});

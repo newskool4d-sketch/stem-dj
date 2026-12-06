@@ -47,7 +47,7 @@ def translate_path(self, path: str) -> str:
 
 ```powershell
 python -c "
-import sys; sys.path.insert(0,'C:/Users/<사용자>/workspace/apps/stem-dj')
+import sys; sys.path.insert(0,'C:/Users/<USER>/workspace/apps/stem-dj')
 from server import StemDJHandler, STATIC_DIR
 from pathlib import Path
 h = StemDJHandler.__new__(StemDJHandler)
@@ -98,7 +98,7 @@ def run_demucs_job(job_id: str, tid: str) -> None:
 - [ ] **Step 5: 서버 임시 기동 확인**
 
 ```powershell
-cd C:\Users\<사용자>\workspace\apps\stem-dj
+cd C:\Users\<USER>\workspace\apps\stem-dj
 python server.py
 ```
 

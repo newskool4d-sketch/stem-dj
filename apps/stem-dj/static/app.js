@@ -2,7 +2,8 @@
 import { $, log } from "./util.js";
 import { audioCtx, masterGain } from "./audio-engine.js";
 import { applyAudioParamTarget, audioParamTarget, percentToUnitTarget } from "./audio-params.js";
-import { crossfadeGains } from "./deck-logic.js";
+import { crossfadeGains, syncTempoPercent } from "./deck-logic.js";
+import { shortcutAllowed } from "./ui-state.js";
 import { Deck } from "./deck.js";
 import {
   initLibrary,
@@ -178,11 +179,12 @@ function bindGlobalControls() {
       log("Sync requires BPM analysis on both decks. Play or load tracks and wait for BPM detection.");
       return;
     }
-    const rate = decks.A.bpm / decks.B.bpm;
-    const pct = Math.max(-16, Math.min(16, (rate - 1) * 100));
+    const { wanted, applied: pct } = syncTempoPercent(decks.A.bpm, decks.A.playbackRate, decks.B.bpm);
     $("tempoB").value = pct;
     $("tempoB").dispatchEvent(new Event("input"));
-    log(`Deck B synced to Deck A: ${pct.toFixed(1)}%`);
+    log(pct === wanted
+      ? `Deck B synced to Deck A: ${pct.toFixed(1)}%`
+      : `템포 차이(${wanted.toFixed(1)}%)가 ±16% 범위를 넘어 ${pct.toFixed(1)}%까지만 맞췄습니다.`);
   });
   document.querySelectorAll("[data-loop]").forEach((btn) => {
     btn.addEventListener("click", () => decks[btn.dataset.deck].setLoop(Number(btn.dataset.loop)));
@@ -191,8 +193,11 @@ function bindGlobalControls() {
 
   document.addEventListener("keydown", (e) => {
     if (handleOverlayKey(e)) return;
-    const tag = document.activeElement?.tagName;
-    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+    const focused = document.activeElement;
+    if (!shortcutAllowed({
+      code: e.code, ctrl: e.ctrlKey, meta: e.metaKey, alt: e.altKey, repeat: e.repeat,
+      tag: focused?.tagName, type: focused?.type,
+    })) return;
     // 버튼·링크에 포커스가 있으면 Space/Enter는 그 요소의 기본 동작(클릭)에 맡긴다
     if ((e.code === "Space" || e.code === "Enter") &&
         document.activeElement?.closest("button, a[href], summary, [role='button']")) return;
@@ -219,13 +224,13 @@ function bindGlobalControls() {
       case "BracketLeft": decks.B.clearLoop();  break;
       case "ArrowLeft":
         e.preventDefault();
-        if (e.shiftKey) decks.B.jumpTo(decks.B.currentTime() - 5);
-        else            decks.A.jumpTo(decks.A.currentTime() - 5);
+        if (e.shiftKey) decks.B.seekByUser(decks.B.currentTime() - 5);
+        else            decks.A.seekByUser(decks.A.currentTime() - 5);
         break;
       case "ArrowRight":
         e.preventDefault();
-        if (e.shiftKey) decks.B.jumpTo(decks.B.currentTime() + 5);
-        else            decks.A.jumpTo(decks.A.currentTime() + 5);
+        if (e.shiftKey) decks.B.seekByUser(decks.B.currentTime() + 5);
+        else            decks.A.seekByUser(decks.A.currentTime() + 5);
         break;
     }
   });
@@ -245,9 +250,11 @@ initLibrary({
   loadTrack: (deckId, track) => {
     decks[deckId].loadMix(track).catch((err) => log(`Deck ${deckId} 로드 실패: ${err.message}`));
   },
-  activeUrls: () => new Set(Object.values(decks).map((d) => d.track?.url).filter(Boolean)),
 });
 bindGlobalControls();
 setupRecording();
+// 루프 판정은 화면 갱신(rAF)과 분리 — 탭이 백그라운드여도 루프가 유지되게 한다.
+setInterval(() => { decks.A.checkLoop(); decks.B.checkLoop(); }, 10);
+setInterval(() => { decks.A.resyncStems(); decks.B.resyncStems(); }, 500);
 refreshLibrary().catch((err) => log(err.message));
 tick();

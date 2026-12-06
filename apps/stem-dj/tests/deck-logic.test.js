@@ -92,3 +92,68 @@ test("clampSeek: time beyond duration clamps to duration", () => {
 test("clampSeek: unknown duration (0) passes time through", () => {
   assert.equal(clampSeek(42, 0), 42);
 });
+
+import {
+  leavesLoop, filterSettings, syncTempoPercent, driftedIndexes, STEM_DRIFT_TOLERANCE,
+  computeLoopBounds, LOOP_END_MARGIN,
+} from "../static/deck-logic.js";
+
+test("leavesLoop is true only when a loop is active and the target is outside it", () => {
+  assert.equal(leavesLoop(50, 0, 0), false);   // 루프 없음
+  assert.equal(leavesLoop(11, 10, 12), false);
+  assert.equal(leavesLoop(10, 10, 12), false);
+  assert.equal(leavesLoop(12, 10, 12), true);  // 끝은 구간 밖
+  assert.equal(leavesLoop(5, 10, 12), true);
+  assert.equal(leavesLoop(95, 10, 12), true);
+});
+
+test("filterSettings opens continuously from the centre and reaches documented extremes", () => {
+  assert.equal(filterSettings(0).type, "allpass");
+  const lowOpen = filterSettings(-1);
+  assert.equal(lowOpen.type, "lowpass");
+  assert.ok(lowOpen.frequency > 18000, `첫 칸은 거의 열림이어야 함: ${lowOpen.frequency}`);
+  assert.ok(Math.abs(filterSettings(-100).frequency - 220) < 1e-6);
+  const highOpen = filterSettings(1);
+  assert.equal(highOpen.type, "highpass");
+  assert.ok(highOpen.frequency < 25, `첫 칸은 거의 열림이어야 함: ${highOpen.frequency}`);
+  assert.ok(Math.abs(filterSettings(100).frequency - 4000) < 1e-6);
+  // 단조 변화
+  assert.ok(filterSettings(-50).frequency < filterSettings(-10).frequency);
+  assert.ok(filterSettings(50).frequency > filterSettings(10).frequency);
+});
+
+test("syncTempoPercent follows deck A's actual playing tempo", () => {
+  const plain = syncTempoPercent(120, 1, 150);
+  assert.ok(Math.abs(plain.applied - -16) < 1e-9);          // -20%는 한도에서 잘림
+  assert.ok(Math.abs(plain.wanted - -20) < 1e-9);
+  const withSlider = syncTempoPercent(120, 1.08, 150);      // A가 +8%로 재생 중
+  assert.ok(Math.abs(withSlider.applied - -13.6) < 1e-9);
+  assert.equal(withSlider.applied, withSlider.wanted);
+});
+
+test("syncTempoPercent folds double and half tempo readings", () => {
+  assert.ok(Math.abs(syncTempoPercent(87, 1, 174).applied) < 1e-9);
+  assert.ok(Math.abs(syncTempoPercent(174, 1, 87).applied) < 1e-9);
+  assert.ok(Math.abs(syncTempoPercent(88, 1, 174).applied - (176 / 174 - 1) * 100) < 1e-9);
+});
+
+test("driftedIndexes lists only stems beyond the tolerance from the first", () => {
+  assert.deepEqual(driftedIndexes([10, 10.01, 10.039, 9.99]), []);
+  assert.deepEqual(driftedIndexes([10, 10.05, 10, 9.9]), [1, 3]);
+  assert.deepEqual(driftedIndexes([10]), []);
+  assert.ok(STEM_DRIFT_TOLERANCE > 0);
+});
+
+test("computeLoopBounds clamps end-of-track loops before ended margin", () => {
+  const normal = computeLoopBounds(10, 4, 120, 180);
+  assert.deepEqual(normal, { loopStart: 10, loopEnd: 12 });
+
+  // 곡 끝(180초) 직전(179초)에서 4박(2초) 루프 → 끝을 180 - LOOP_END_MARGIN으로 당기고 길이 유지
+  const tail = computeLoopBounds(179, 4, 120, 180);
+  assert.ok(Math.abs(tail.loopEnd - (180 - LOOP_END_MARGIN)) < 1e-9);
+  assert.ok(Math.abs((tail.loopEnd - tail.loopStart) - 2) < 1e-9);
+
+  // duration 미상(0)일 때는 기존처럼 계산
+  assert.deepEqual(computeLoopBounds(5, 2, null, 0), { loopStart: 5, loopEnd: 6 });
+  assert.deepEqual(computeLoopBounds(5, 0, 120, 180), { loopStart: 0, loopEnd: 0 });
+});

@@ -68,3 +68,37 @@ test("formatStemJobStatus: formats error, missing, and unknown states", () => {
   assert.equal(missingLabel, "Stem job missing");
   assert.equal(unknownLabel, "Stem job paused");
 });
+
+import { shortcutAllowed, stemActionLabel } from "../static/ui-state.js";
+
+test("shortcutAllowed keeps shortcuts alive on faders and checkboxes", () => {
+  assert.equal(shortcutAllowed({ code: "Space", tag: "BODY" }), true);
+  assert.equal(shortcutAllowed({ code: "Digit1", tag: "INPUT", type: "range" }), true);
+  assert.equal(shortcutAllowed({ code: "Space", tag: "INPUT", type: "range" }), true);
+  assert.equal(shortcutAllowed({ code: "KeyQ", tag: "INPUT", type: "checkbox" }), true);
+});
+
+test("shortcutAllowed yields keys the focused control needs", () => {
+  assert.equal(shortcutAllowed({ code: "ArrowLeft", tag: "INPUT", type: "range" }), false);
+  assert.equal(shortcutAllowed({ code: "Space", tag: "INPUT", type: "checkbox" }), false);
+  for (const type of ["text", "search", "number", "file"]) {
+    assert.equal(shortcutAllowed({ code: "Digit1", tag: "INPUT", type }), false, type);
+  }
+  assert.equal(shortcutAllowed({ code: "KeyQ", tag: "SELECT" }), false);
+  assert.equal(shortcutAllowed({ code: "KeyQ", tag: "TEXTAREA" }), false);
+});
+
+test("shortcutAllowed ignores modifier combos and key repeat except seeking arrows", () => {
+  assert.equal(shortcutAllowed({ code: "KeyR", ctrl: true, tag: "BODY" }), false);
+  assert.equal(shortcutAllowed({ code: "KeyW", meta: true, tag: "BODY" }), false);
+  assert.equal(shortcutAllowed({ code: "KeyP", alt: true, tag: "BODY" }), false);
+  assert.equal(shortcutAllowed({ code: "Space", repeat: true, tag: "BODY" }), false);
+  assert.equal(shortcutAllowed({ code: "ArrowRight", repeat: true, tag: "BODY" }), true);
+});
+
+test("stemActionLabel switches between split, cancel, and original mix", () => {
+  assert.equal(stemActionLabel({ running: false, mode: "mix" }), "Stem Split");
+  assert.equal(stemActionLabel({ running: true, mode: "mix" }), "Cancel Split");
+  assert.equal(stemActionLabel({ running: true, mode: "stems" }), "Cancel Split");
+  assert.equal(stemActionLabel({ running: false, mode: "stems" }), "Original Mix");
+});

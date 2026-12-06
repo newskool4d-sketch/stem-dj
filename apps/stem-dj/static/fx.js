@@ -32,10 +32,17 @@ export class FlangerNode {
     this.input.connect(delay);
     delay.connect(this.wet);
     this.wet.connect(this.output);
-    this.input.connect(this.output);
+    this.dry = ctx.createGain();
+    this.input.connect(this.dry);
+    this.dry.connect(this.output);
     this.lfo.start();
   }
-  setWet(v) { applyAudioParamTarget(this.wet.gain, audioParamTarget(v, { now: this.ctx.currentTime })); }
+  // wet을 올리는 만큼 dry를 내려 합이 원음 크기를 넘지 않게 한다(최대 dry 0.5 + wet 0.5).
+  setWet(v) {
+    const now = this.ctx.currentTime;
+    applyAudioParamTarget(this.wet.gain, audioParamTarget(v / 2, { now }));
+    applyAudioParamTarget(this.dry.gain, audioParamTarget(1 - v / 2, { now }));
+  }
   dispose() { try { this.lfo.stop(); } catch {} }
 }
 
@@ -54,18 +61,28 @@ export class PhaserNode {
       return f;
     });
     this.lfo = ctx.createOscillator();
-    const lfoGain = ctx.createGain();
     this.lfo.frequency.value = 0.3;
-    lfoGain.gain.value = 800;
-    this.lfo.connect(lfoGain);
-    allpasses.forEach((f) => lfoGain.connect(f.frequency));
+    // 각 단을 중심 주파수의 ±50%로 흔든다. 고정 깊이(800Hz)는 낮은 단을 0Hz 아래로 밀어냈다.
+    allpasses.forEach((f) => {
+      const depth = ctx.createGain();
+      depth.gain.value = f.frequency.value * 0.5;
+      this.lfo.connect(depth);
+      depth.connect(f.frequency);
+    });
     this.input.connect(allpasses[0]);
     for (let i = 0; i < 3; i++) allpasses[i].connect(allpasses[i + 1]);
     allpasses[3].connect(this.wet);
     this.wet.connect(this.output);
-    this.input.connect(this.output);
+    this.dry = ctx.createGain();
+    this.input.connect(this.dry);
+    this.dry.connect(this.output);
     this.lfo.start();
   }
-  setWet(v) { applyAudioParamTarget(this.wet.gain, audioParamTarget(v, { now: this.ctx.currentTime })); }
+  // wet을 올리는 만큼 dry를 내려 합이 원음 크기를 넘지 않게 한다(최대 dry 0.5 + wet 0.5).
+  setWet(v) {
+    const now = this.ctx.currentTime;
+    applyAudioParamTarget(this.wet.gain, audioParamTarget(v / 2, { now }));
+    applyAudioParamTarget(this.dry.gain, audioParamTarget(1 - v / 2, { now }));
+  }
   dispose() { try { this.lfo.stop(); } catch {} }
 }

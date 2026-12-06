@@ -7,6 +7,7 @@ import mimetypes
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -31,6 +32,13 @@ ALLOWED_ORIGINS = frozenset({
     f"http://{SERVER_HOST}:{SERVER_PORT}",
     f"http://localhost:{SERVER_PORT}",
 })
+ALLOWED_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "[::1]"})
+RESCAN_ON_MISS_SECONDS = 5.0
+SCAN_DEADLINE_SECONDS = 20
+MAX_SCAN_TRACKS = 20000
+CANCEL_MESSAGE = "stem 분리를 취소했습니다."
+DEMUCS_TIMEOUT_SECONDS = 3600
+MAX_JOB_MESSAGE_CHARS = 2000
 JOB_RETENTION_SECONDS = 3600
 ACTIVE_JOB_STALE_SECONDS = 3600
 STALE_JOB_MESSAGE = "stem 분리 작업이 오래 응답하지 않아 중단된 것으로 표시했습니다. 다시 시도해 주세요."
@@ -40,7 +48,9 @@ TRACKS: dict[str, Path] = {}
 TRACKS_LOCK = threading.Lock()
 JOBS: dict[str, dict] = {}
 JOBS_LOCK = threading.Lock()
-SCAN_STATE = {"limited": False, "message": ""}
+SCAN_STATE = {"limited": False, "message": "", "at": float("-inf")}
+DEMUCS_SLOT = threading.Semaphore(1)  # Demucs는 CPU·메모리를 크게 쓰므로 한 번에 하나만 실행한다.
+JOB_PROCS: dict[str, subprocess.Popen] = {}  # 실행 중인 Demucs 프로세스 (JOBS_LOCK으로 보호)
 
 
 def ensure_dirs() -> None:
@@ -48,18 +58,38 @@ def ensure_dirs() -> None:
     stems_dir().mkdir(parents=True, exist_ok=True)
 
 
+_CONFIG_CACHE: dict = {"key": None, "data": None}
+
+
 def load_config() -> dict:
-    if not CONFIG_PATH.exists():
-        return {"library": str(DEFAULT_LIBRARY_DIR)}
+    # 스캔 한 번에 트랙 수만큼 호출되므로 파일이 바뀌지 않았으면 다시 읽지 않는다.
+    default = {"library": str(DEFAULT_LIBRARY_DIR)}
+    try:
+        stat = CONFIG_PATH.stat()
+    except OSError:
+        return default
+    key = (str(CONFIG_PATH), stat.st_mtime_ns, stat.st_size, default["library"])
+    if _CONFIG_CACHE["key"] == key:
+        return _CONFIG_CACHE["data"]
     try:
         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        return {"library": data.get("library") or str(DEFAULT_LIBRARY_DIR)}
-    except Exception:
-        return {"library": str(DEFAULT_LIBRARY_DIR)}
+        result = {"library": data.get("library") or default["library"]}
+    except Exception as exc:
+        print(
+            f"[stem-dj] 설정 파일을 읽을 수 없어 기본 라이브러리를 사용합니다: {CONFIG_PATH} ({exc})",
+            file=sys.stderr,
+        )
+        result = default
+    _CONFIG_CACHE["key"] = key
+    _CONFIG_CACHE["data"] = result
+    return result
 
 
 def save_config(data: dict) -> None:
-    CONFIG_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    # 임시 파일에 쓴 뒤 교체해, 쓰는 도중 읽히거나 중단돼도 설정이 깨지지 않게 한다.
+    tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, CONFIG_PATH)
 
 
 def library_dir() -> Path:
@@ -83,11 +113,21 @@ def path_is_inside(path: Path, root: Path) -> bool:
 
 
 def scan_library() -> list[dict]:
-    ensure_dirs()
     base_dir = library_dir()
+    try:
+        ensure_dirs()
+    except OSError:
+        # 드라이브 분리 등으로 라이브러리에 접근할 수 없으면 빈 목록과 안내 문구로 응답한다.
+        with TRACKS_LOCK:
+            TRACKS.clear()
+        SCAN_STATE["limited"] = False
+        SCAN_STATE["message"] = f"라이브러리 폴더에 접근할 수 없습니다: {base_dir}"
+        SCAN_STATE["at"] = time.monotonic()
+        return []
     stem_root = stems_dir()
-    deadline = time.monotonic() + 6
-    max_tracks = 2000
+    stem_root_resolved = stem_root.resolve()
+    deadline = time.monotonic() + SCAN_DEADLINE_SECONDS
+    max_tracks = MAX_SCAN_TRACKS
     tracks = []
     # 스캔 중 다른 요청이 빈 TRACKS를 보지 않도록 지역 dict에 모은 뒤 한 번에 교체한다.
     new_tracks: dict[str, Path] = {}
@@ -100,7 +140,7 @@ def scan_library() -> list[dict]:
                 break
             dirnames[:] = [
                 name for name in dirnames
-                if not name.startswith(".") and (root_path / name).resolve() != stem_root.resolve()
+                if not name.startswith(".") and (root_path / name).resolve() != stem_root_resolved
             ]
             for filename in sorted(filenames):
                 if time.monotonic() > deadline or len(tracks) >= max_tracks:
@@ -109,9 +149,12 @@ def scan_library() -> list[dict]:
                 path = root_path / filename
                 if path.suffix.lower() not in AUDIO_EXTENSIONS:
                     continue
-                tid = track_id(path)
+                try:
+                    stat = path.stat()
+                    tid = track_id(path)
+                except OSError:
+                    continue  # 읽을 수 없는 파일 1건이 전체 목록을 깨뜨리지 않게 건너뛴다.
                 new_tracks[tid] = path
-                stat = path.stat()
                 tracks.append(
                     {
                         "id": tid,
@@ -120,7 +163,7 @@ def scan_library() -> list[dict]:
                         "path": str(path),
                         "size": stat.st_size,
                         "modified": int(stat.st_mtime),
-                        "stemReady": stems_ready(tid),
+                        "stemReady": stems_ready(tid, stem_root),
                         "url": f"/media?id={tid}",
                     }
                 )
@@ -129,6 +172,7 @@ def scan_library() -> list[dict]:
             TRACKS.clear()
             TRACKS.update(new_tracks)
         SCAN_STATE["limited"] = limited
+        SCAN_STATE["at"] = time.monotonic()
         SCAN_STATE["message"] = (
             f"라이브러리가 커서 먼저 찾은 {len(tracks)}개만 표시했습니다."
             if limited else ""
@@ -141,7 +185,8 @@ def safe_track_path(tid: str) -> Path | None:
         return None
     with TRACKS_LOCK:
         path = TRACKS.get(tid)
-    if path is None:
+    # 모르는 id마다 전체 스캔하면 잘못된 요청만으로 디스크를 계속 훑게 되므로 간격을 둔다.
+    if path is None and time.monotonic() - SCAN_STATE["at"] >= RESCAN_ON_MISS_SECONDS:
         scan_library()
         with TRACKS_LOCK:
             path = TRACKS.get(tid)
@@ -152,13 +197,16 @@ def safe_track_path(tid: str) -> Path | None:
     return path
 
 
-def stem_dir(tid: str) -> Path:
-    return stems_dir() / tid
+def stem_dir(tid: str, root: Path | None = None) -> Path:
+    return (root if root is not None else stems_dir()) / tid
 
 
-def stems_ready(tid: str) -> bool:
-    base = stem_dir(tid)
-    return all((base / f"{name}.wav").exists() for name in STEM_NAMES)
+def stems_ready(tid: str, root: Path | None = None) -> bool:
+    base = stem_dir(tid, root)
+    try:
+        return all((base / f"{name}.wav").stat().st_size > 0 for name in STEM_NAMES)
+    except OSError:
+        return False
 
 
 def safe_stem_path(tid: str, name: str) -> Path | None:
@@ -233,15 +281,65 @@ def stream_file(handler: SimpleHTTPRequestHandler, path: Path) -> None:
     handler.send_header("Accept-Ranges", "bytes")
     handler.send_header("Content-Length", str(length))
     handler.end_headers()
-    with path.open("rb") as fh:
-        fh.seek(start)
-        remaining = length
-        while remaining > 0:
-            data = fh.read(min(1024 * 512, remaining))
-            if not data:
-                break
-            handler.wfile.write(data)
-            remaining -= len(data)
+    if handler.command == "HEAD":
+        return
+    try:
+        with path.open("rb") as fh:
+            fh.seek(start)
+            remaining = length
+            while remaining > 0:
+                data = fh.read(min(1024 * 512, remaining))
+                if not data:
+                    break
+                handler.wfile.write(data)
+                remaining -= len(data)
+    except ConnectionError:
+        pass  # 재생 위치를 옮기면 브라우저가 진행 중인 요청을 끊는다. 정상 동작이므로 조용히 끝낸다.
+
+
+def kill_process_tree(proc: subprocess.Popen) -> None:
+    # Windows의 demucs.exe는 실제 작업을 자식 python 프로세스에 맡기므로 트리 전체를 끝내야 한다.
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, check=False)
+    else:
+        proc.terminate()
+
+
+def job_cancelled(job_id: str) -> bool:
+    with JOBS_LOCK:
+        return bool(JOBS.get(job_id, {}).get("cancel"))
+
+
+def cancel_job(job_id: str) -> bool:
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if not job or job.get("status") not in ("queued", "running"):
+            return False
+        job.update(cancel=True, status="error", message=CANCEL_MESSAGE, updated=time.time())
+        proc = JOB_PROCS.get(job_id)
+    if proc:
+        kill_process_tree(proc)
+    return True
+
+
+def stop_all_jobs() -> None:
+    with JOBS_LOCK:
+        procs = list(JOB_PROCS.values())
+    for proc in procs:
+        kill_process_tree(proc)
+
+
+def start_running_job(job_id: str, message: str) -> bool:
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if not job or job.get("cancel"):
+            if job and job.get("cancel"):
+                job.update(status="error", message=CANCEL_MESSAGE, updated=time.time())
+            return False
+        job.update(status="running", message=message, updated=time.time())
+        return True
 
 
 def run_demucs_job(job_id: str, tid: str) -> None:
@@ -261,30 +359,67 @@ def run_demucs_job(job_id: str, tid: str) -> None:
     out_root = stems_dir() / "_jobs" / job_id
     target = stem_dir(tid)
     target.mkdir(parents=True, exist_ok=True)
-    set_job(job_id, status="running", message="stem 분리 중입니다. 곡 길이에 따라 몇 분 걸릴 수 있습니다.")
+    DEMUCS_SLOT.acquire()  # 앞선 작업이 끝날 때까지 queued 상태로 대기
     try:
+        if not start_running_job(job_id, "stem 분리 중입니다. 곡 길이에 따라 몇 분 걸릴 수 있습니다."):
+            return
         cmd = [demucs, "-n", "htdemucs", "--out", str(out_root), str(source)]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace",
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},  # 한글 경로가 든 오류 메시지가 깨지지 않게
+        )
+        cancelled_on_spawn = False
+        with JOBS_LOCK:
+            if JOBS.get(job_id, {}).get("cancel"):
+                cancelled_on_spawn = True
+            else:
+                JOB_PROCS[job_id] = proc
+        try:
+            if cancelled_on_spawn or job_cancelled(job_id):  # 프로세스를 띄우는 사이에 취소됨
+                kill_process_tree(proc)
+            stdout, stderr = proc.communicate(timeout=DEMUCS_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            kill_process_tree(proc)
+            proc.communicate()
+            raise
+        finally:
+            with JOBS_LOCK:
+                JOB_PROCS.pop(job_id, None)
+        if job_cancelled(job_id):
+            set_job(job_id, status="error", message=CANCEL_MESSAGE)
+            return
         if proc.returncode != 0:
-            set_job(job_id, status="error", message=(proc.stderr or proc.stdout or "Demucs 실행 실패").strip())
+            detail = (stderr or stdout or "Demucs 실행 실패").strip()
+            set_job(job_id, status="error", message=detail[-MAX_JOB_MESSAGE_CHARS:])
             return
         produced = out_root / "htdemucs" / source.stem
         missing = [name for name in STEM_NAMES if not (produced / f"{name}.wav").exists()]
         if missing:
             set_job(job_id, status="error", message=f"분리 결과 파일 누락: {', '.join(missing)}")
             return
+        # 임시 이름으로 모두 복사한 뒤 교체한다. 복사 중이거나 중단된 파일이
+        # stems_ready()에 완성본으로 보이지 않게 하기 위함.
         for name in STEM_NAMES:
-            shutil.copy2(produced / f"{name}.wav", target / f"{name}.wav")
+            shutil.copy2(produced / f"{name}.wav", target / f"{name}.wav.part")
+        for name in STEM_NAMES:
+            os.replace(target / f"{name}.wav.part", target / f"{name}.wav")
         set_job(job_id, status="done", message="stem 분리가 완료되었습니다.", stems=stem_payload(tid)["stems"])
+    except subprocess.TimeoutExpired:
+        set_job(job_id, status="error", message="stem 분리가 제한 시간을 넘겨 중단했습니다.")
     except Exception as exc:
-        set_job(job_id, status="error", message=str(exc))
+        set_job(job_id, status="error", message=str(exc)[-MAX_JOB_MESSAGE_CHARS:])
     finally:
+        DEMUCS_SLOT.release()
         shutil.rmtree(out_root, ignore_errors=True)
 
 
 def set_job(job_id: str, **updates) -> None:
     with JOBS_LOCK:
         job = JOBS.setdefault(job_id, {})
+        if job.get("cancel"):
+            job.update(status="error", message=CANCEL_MESSAGE, updated=time.time())
+            return
         job.update(updates)
         job["updated"] = time.time()
 
@@ -318,6 +453,18 @@ def purge_old_jobs() -> None:
 class StemDJHandler(SimpleHTTPRequestHandler):
     server_version = "StemDJ/0.1"
 
+    def log_request(self, code="-", size="-") -> None:
+        # 재생 중 수없이 나오는 정상 응답은 기록하지 않고 오류(4xx·5xx)만 남긴다.
+        status = code.value if isinstance(code, HTTPStatus) else code
+        if isinstance(status, int) and status < 400:
+            return
+        super().log_request(code, size)
+
+    def end_headers(self) -> None:
+        # 브라우저가 묵은 JS 모듈을 새 모듈과 섞어 쓰지 않도록 매번 서버에 재확인하게 한다.
+        self.send_header("Cache-Control", "no-cache")
+        super().end_headers()
+
     def translate_path(self, path: str) -> str:
         parsed = urlparse(path)
         clean = unquote(parsed.path).lstrip("/")
@@ -328,7 +475,26 @@ class StemDJHandler(SimpleHTTPRequestHandler):
             return str(STATIC_DIR / "__traversal_blocked__")  # 존재하지 않는 경로 → 404
         return str(resolved)
 
+    # DNS rebinding 방어: 외부 도메인 이름으로 접근한 요청(Host가 로컬 이름이 아님)을 거부한다.
+    def _reject_bad_host(self) -> bool:
+        host = (self.headers.get("Host") or "").strip().lower()
+        hostname = host if host.endswith("]") else host.rsplit(":", 1)[0]
+        if hostname in ALLOWED_HOSTNAMES:
+            return False
+        self.send_error(HTTPStatus.FORBIDDEN, "host not allowed")
+        return True
+
+    def do_HEAD(self) -> None:
+        if urlparse(self.path).path in ("/media", "/stem"):
+            self.do_GET()  # stream_file이 HEAD 요청에는 본문 없이 헤더만 보낸다
+            return
+        if self._reject_bad_host():
+            return
+        super().do_HEAD()
+
     def do_GET(self) -> None:
+        if self._reject_bad_host():
+            return
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
         if parsed.path == "/api/library":
@@ -373,12 +539,20 @@ class StemDJHandler(SimpleHTTPRequestHandler):
             return
         super().do_GET()
 
+    def _allowed_origins(self) -> set[str]:
+        port = getattr(self.server, "server_port", None) or self.server.server_address[1]
+        return {
+            f"http://127.0.0.1:{port}",
+            f"http://localhost:{port}",
+            f"http://[::1]:{port}",
+        }
+
     # 상태 변경 POST에 대한 CSRF 방어.
     # 악성 웹페이지가 Content-Type: text/plain(프리플라이트 미유발)으로 로컬 서버에
     # JSON 본문을 보내 설정을 바꾸는 것을 막는다. 정식 UI(동일 출처) 요청만 허용한다.
     def _reject_csrf(self) -> bool:
         origin = self.headers.get("Origin")
-        if origin is not None and origin not in ALLOWED_ORIGINS:
+        if origin is not None and origin not in self._allowed_origins():
             write_json(self, {"status": "error", "message": "허용되지 않은 출처의 요청입니다."}, 403)
             return True
         ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
@@ -411,25 +585,36 @@ class StemDJHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
-        if self._reject_csrf():
+        if self._reject_bad_host() or self._reject_csrf():
             return
         if parsed.path == "/api/settings":
             payload = self._read_json_object()
             if payload is None:
                 return
-            library = str(payload.get("library", "")).strip()
-            if not library:
+            library = payload.get("library")
+            if not isinstance(library, str) or not library.strip():
                 write_json(self, {"status": "error", "message": "라이브러리 경로가 비어 있습니다."}, 400)
                 return
-            target = Path(library).expanduser()
+            target = Path(library.strip()).expanduser()
+            # 오타·상대 경로로 엉뚱한 곳에 폴더가 생기지 않도록 이미 있는 절대 경로 폴더만 받는다.
+            if not target.is_absolute() or not target.is_dir():
+                write_json(self, {"status": "error", "message": "존재하는 폴더의 전체 경로를 입력하세요."}, 400)
+                return
             try:
-                target.mkdir(parents=True, exist_ok=True)
                 save_config({"library": str(target)})
                 ensure_dirs()
             except Exception as exc:
                 write_json(self, {"status": "error", "message": str(exc)}, 400)
                 return
             write_json(self, {"status": "ok", "library": str(target), "tracks": scan_library()})
+            return
+        if parsed.path == "/api/stems/cancel":
+            payload = self._read_json_object()
+            if payload is None:
+                return
+            job_id = payload.get("job")
+            cancelled = isinstance(job_id, str) and cancel_job(job_id)
+            write_json(self, {"status": "ok" if cancelled else "missing"})
             return
         if parsed.path != "/api/stems/start":
             self.send_error(HTTPStatus.NOT_FOUND, "not found")
@@ -469,13 +654,28 @@ class StemDJHandler(SimpleHTTPRequestHandler):
         write_json(self, {"status": status, "job": job_id})
 
 
+class StemDJServer(ThreadingHTTPServer):
+    # Windows에서 주소 재사용을 켜면 같은 포트에 서버가 두 개 떠도 오류가 나지 않는다.
+    allow_reuse_address = os.name != "nt"
+
+
 def main() -> None:
     ensure_dirs()
+    shutil.rmtree(stems_dir() / "_jobs", ignore_errors=True)  # 이전 실행이 남긴 분리 임시 폴더 정리
     os.chdir(STATIC_DIR)
-    server = ThreadingHTTPServer((SERVER_HOST, SERVER_PORT), StemDJHandler)
+    try:
+        server = StemDJServer((SERVER_HOST, SERVER_PORT), StemDJHandler)
+    except OSError as exc:
+        print(f"포트 {SERVER_PORT}을 열 수 없습니다. Stem DJ가 이미 실행 중인지 확인하세요. ({exc})", file=sys.stderr)
+        raise SystemExit(1)
     print(f"Stem DJ running at http://{SERVER_HOST}:{SERVER_PORT}")
     print(f"Library: {library_dir()}")
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_all_jobs()  # 서버를 끄면 실행 중이던 Demucs도 함께 끝낸다
 
 
 if __name__ == "__main__":

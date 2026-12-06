@@ -1,34 +1,27 @@
 // 트랙 라이브러리 — 목록 상태·렌더·탐색. 덱 의존은 initLibrary 콜백으로 주입 (순환 의존 차단)
 import { $, log, getBpmCache } from "./util.js";
+import {
+  searchTracks, filterAndSortTracks, browseTracks, limitRows, trackKey, isSameTrack,
+} from "./library-logic.js";
 
 let libraryTracks = [];
 let selectedTrack = null;
-const localObjectUrls = [];
 
 // initLibrary로 주입되는 어댑터
 let loadTrack = () => {};
 const BROWSE_EXTS = ["mp3", "wav", "flac", "m4a", "aac", "ogg"];
-let activeUrls = () => new Set();
 
 export function initLibrary(adapters) {
   loadTrack = adapters.loadTrack;
-  activeUrls = adapters.activeUrls;
   bindLibraryControls();
 }
 
 export async function refreshLibrary() {
-  // 덱에서 사용 중이지 않은 local object URL 해제
-  const inUse = activeUrls();
-  for (let i = localObjectUrls.length - 1; i >= 0; i--) {
-    if (!inUse.has(localObjectUrls[i])) {
-      URL.revokeObjectURL(localObjectUrls[i]);
-      localObjectUrls.splice(i, 1);
-    }
-  }
   const res = await fetch("/api/library");
   if (!res.ok) throw new Error(`라이브러리 조회 실패 (HTTP ${res.status})`);
   const data = await res.json();
-  libraryTracks = data.tracks;
+  // "Add files"로 추가한 로컬 곡(id 없음)은 서버 목록에 없으므로 새로고침에도 유지한다.
+  libraryTracks = [...libraryTracks.filter((t) => t.id === null), ...data.tracks];
   libraryTracks.forEach(t => { if (!t.bpm) t.bpm = getBpmCache(t.id); });
   $("libraryPath").textContent = data.library;
   $("libraryInput").value = data.library;
@@ -42,9 +35,10 @@ export function renderTracks() {
   const q = $("search").value.trim().toLowerCase();
   const list = $("trackList");
   list.innerHTML = "";
-  libraryTracks.filter((t) => t.title.toLowerCase().includes(q) || t.filename.toLowerCase().includes(q)).forEach((track) => {
+  const { rows, hidden } = limitRows(searchTracks(libraryTracks, q));
+  rows.forEach((track) => {
     const row = document.createElement("div");
-    row.className = "track" + (selectedTrack?.id === track.id ? " selected" : "");
+    row.className = "track" + (isSameTrack(selectedTrack, track) ? " selected" : "");
     const size = track.size ? `${Math.round(track.size / 1024 / 1024)} MB` : "local";
     const titleEl = document.createElement("strong");
     titleEl.textContent = track.title;
@@ -71,6 +65,16 @@ export function renderTracks() {
     makeRowKeyboardSelectable(row, track, list, ".track");
     list.appendChild(row);
   });
+  appendHiddenNotice(list, hidden);
+}
+
+// 화면에 다 그리지 않은 곡이 있으면 그 수를 알린다(검색은 전체 목록을 대상으로 한다).
+function appendHiddenNotice(container, hidden) {
+  if (!hidden) return;
+  const note = document.createElement("div");
+  note.className = "notice";
+  note.textContent = `${hidden}곡이 더 있습니다. 검색으로 좁혀 보세요.`;
+  container.appendChild(note);
 }
 
 export function renderLibraryTab() {
@@ -78,28 +82,15 @@ export function renderLibraryTab() {
   const filter = $("libFilter")?.value || "all";
   const sort = $("libSort")?.value || "title";
 
-  let tracks = libraryTracks.filter((t) => {
-    const matchQ = !q || t.title.toLowerCase().includes(q) || t.filename.toLowerCase().includes(q);
-    const matchF =
-      filter === "all" ||
-      (filter === "stems" && t.stemReady) ||
-      (filter === "nostems" && !t.stemReady);
-    return matchQ && matchF;
-  });
-
-  tracks = [...tracks].sort((a, b) => {
-    if (sort === "bpm") return (a.bpm ?? 9999) - (b.bpm ?? 9999);
-    if (sort === "size") return (b.size ?? 0) - (a.size ?? 0);
-    if (sort === "modified") return (b.modified ?? 0) - (a.modified ?? 0);
-    return a.title.localeCompare(b.title);
-  });
+  const tracks = filterAndSortTracks(libraryTracks, { query: q, filter, sort });
+  const { rows: visible, hidden } = limitRows(tracks);
 
   const rows = $("libRows");
   rows.innerHTML = "";
 
-  tracks.forEach((track, i) => {
+  visible.forEach((track, i) => {
     const row = document.createElement("div");
-    row.className = "lib-row" + (selectedTrack?.id === track.id ? " selected" : "");
+    row.className = "lib-row" + (isSameTrack(selectedTrack, track) ? " selected" : "");
 
     const cells = [
       { text: String(i + 1), tag: "span" },
@@ -145,6 +136,7 @@ export function renderLibraryTab() {
 
     rows.appendChild(row);
   });
+  appendHiddenNotice(rows, hidden);
 
   const status = $("libStatus");
   if (status && $("libraryPath")) {
@@ -159,14 +151,8 @@ export function renderBrowseTab() {
   const stemsNo = $("fStemsNo")?.checked ?? false;
   const exts = BROWSE_EXTS.filter((e) => $(`fExt_${e}`)?.checked ?? false);
 
-  const results = libraryTracks.filter((t) => {
-    const bpm = t.bpm;
-    const bpmOk = !bpm || (bpm >= bpmMin && bpm <= bpmMax);
-    const stemsOk = (stemsReady && t.stemReady) || (stemsNo && !t.stemReady);
-    const ext = t.filename.split(".").pop().toLowerCase();
-    const extOk = exts.length === 0 || exts.includes(ext);
-    return bpmOk && stemsOk && extOk;
-  });
+  const results = browseTracks(libraryTracks, { bpmMin, bpmMax, stemsReady, stemsNo, exts });
+  const { rows: visible, hidden } = limitRows(results);
 
   const count = $("browseCount");
   if (count) count.textContent = `${results.length}개 결과`;
@@ -175,7 +161,7 @@ export function renderBrowseTab() {
   if (!container) return;
   container.innerHTML = "";
 
-  results.forEach((track) => {
+  visible.forEach((track) => {
     const row = document.createElement("div");
     row.className = "browse-row";
 
@@ -217,6 +203,7 @@ export function renderBrowseTab() {
     row.appendChild(actions);
     container.appendChild(row);
   });
+  appendHiddenNotice(container, hidden);
 }
 
 // 행을 Tab 포커스 가능하게 하고 Enter/Space로 클릭(선택)과 동일하게 동작시킨다.
@@ -224,7 +211,7 @@ export function renderBrowseTab() {
 // 클릭 핸들러가 목록을 다시 그리므로 같은 트랙 행에 포커스를 복원한다.
 function makeRowKeyboardSelectable(row, track, container, selector) {
   row.tabIndex = 0;
-  row.dataset.trackKey = track.id ?? track.url;
+  row.dataset.trackKey = trackKey(track) ?? "";
   row.addEventListener("keydown", (e) => {
     if (e.target !== row || (e.key !== "Enter" && e.key !== " ")) return;
     e.preventDefault();
@@ -255,7 +242,6 @@ export function renderSelectedPreview() {
 
 function localFileTrack(file) {
   const url = URL.createObjectURL(file);
-  localObjectUrls.push(url);
   return {
     id: null,
     title: file.name.replace(/\.[^.]+$/, ""),
@@ -273,25 +259,31 @@ function loadSelectedTo(deckId) {
 }
 
 function bindLibraryControls() {
-  $("refreshLibrary").addEventListener("click", refreshLibrary);
+  $("refreshLibrary").addEventListener("click", () => refreshLibrary().catch((err) => log(err.message)));
   $("saveLibrary").addEventListener("click", async () => {
     const library = $("libraryInput").value.trim();
     if (!library) {
       log("라이브러리 경로가 비어 있습니다.");
       return;
     }
-    const response = await fetch("/api/settings", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ library }),
-    });
-    const data = await response.json();
+    let response, data;
+    try {
+      response = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ library }),
+      });
+      data = await response.json();
+    } catch (err) {
+      log(`라이브러리 설정 실패: ${err.message}`);
+      return;
+    }
     if (!response.ok || data.status === "error") {
       log(data.message || "라이브러리 설정 실패");
       return;
     }
     selectedTrack = null;
-    await refreshLibrary();
+    await refreshLibrary().catch((err) => log(err.message));
     renderSelectedPreview();
     log(`Library set: ${data.library}`);
   });
@@ -300,7 +292,7 @@ function bindLibraryControls() {
   $("libSearch")?.addEventListener("input", renderLibraryTab);
   $("libFilter")?.addEventListener("change", renderLibraryTab);
   $("libSort")?.addEventListener("change", renderLibraryTab);
-  $("libRefresh")?.addEventListener("click", () => refreshLibrary().then(renderLibraryTab));
+  $("libRefresh")?.addEventListener("click", () => refreshLibrary().then(renderLibraryTab).catch((err) => log(err.message)));
   // BROWSE 탭 컨트롤
   $("browseApply")?.addEventListener("click", renderBrowseTab);
   $("browseReset")?.addEventListener("click", () => {
@@ -314,10 +306,13 @@ function bindLibraryControls() {
   $("loadToB").addEventListener("click", () => loadSelectedTo("B"));
   $("filePicker").addEventListener("change", (event) => {
     const files = [...event.target.files];
+    event.target.value = "";  // 같은 파일을 다시 선택해도 change 이벤트가 발생하게 한다
+    if (!files.length) return;
     const localTracks = files.map(localFileTrack);
     libraryTracks = [...localTracks, ...libraryTracks];
     selectedTrack = localTracks[0] || selectedTrack;
     renderTracks();
+    renderLibraryTab();
     renderSelectedPreview();
     log(`${localTracks.length} local file(s) added`);
   });

@@ -70,59 +70,96 @@ function stopLevelMeter() {
 }
 
 export function setupRecording() {
+  let recordBusy = false;
+
+  function resetRecUi() {
+    $("recordBtn").textContent = "Record";
+    $("recToggle").textContent = "Record";
+    stopRecTimer();
+    stopLevelMeter();
+  }
+
   async function doRecord() {
-    await ensureAudio();
-    if (mediaRecorder && mediaRecorder.state === "recording") {
-      mediaRecorder.stop();
-      $("recordBtn").textContent = "Record";
-      $("recToggle").textContent = "Record";
-      stopRecTimer();
-      stopLevelMeter();
-      return;
-    }
-    if (!recorderDestination?.stream) {
-      log("오디오 스트림을 초기화할 수 없습니다.");
-      return;
-    }
-    recordedChunks = [];
-    const recLink = $("recDownload");
-    if (recLink) {
-      recLink.hidden = true;
-      recLink.removeAttribute("href");
-      recLink.textContent = "Download .webm";
-    }
-    mediaRecorder = new MediaRecorder(recorderDestination.stream);
-    mediaRecorder.ondataavailable = (event) => {
-      if (event.data.size) recordedChunks.push(event.data);
-    };
-    mediaRecorder.onstop = () => {
-      const topLink = $("downloadMix");
-      if (topLink.href && topLink.href.startsWith("blob:")) {
-        URL.revokeObjectURL(topLink.href);
+    if (recordBusy) return;
+    recordBusy = true;
+    try {
+      await ensureAudio();
+      if (mediaRecorder && mediaRecorder.state === "recording") {
+        mediaRecorder.stop();
+        resetRecUi();
+        return;
       }
-      const blob = new Blob(recordedChunks, { type: "audio/webm" });
-      const url = URL.createObjectURL(blob);
-      // topbar 링크
-      topLink.href = url;
-      topLink.download = `stem-dj-mix-${Date.now()}.webm`;
-      topLink.hidden = false;
-      topLink.textContent = "Download mix";
-      // REC 오버레이 링크
+      if (!recorderDestination?.stream || typeof MediaRecorder === "undefined") {
+        log("오디오 스트림을 초기화할 수 없습니다.");
+        return;
+      }
+      if (audioCtx?.state === "suspended") {
+        try { await audioCtx.resume(); } catch {}
+      }
+      recordedChunks = [];
       const recLink = $("recDownload");
       if (recLink) {
-        recLink.href = url;
-        recLink.download = topLink.download;
-        recLink.hidden = false;
+        recLink.hidden = true;
+        recLink.removeAttribute("href");
         recLink.textContent = "Download .webm";
       }
-      log("녹음 완료");
-    };
-    mediaRecorder.start();
-    $("recordBtn").textContent = "Stop";
-    $("recToggle").textContent = "Stop";
-    startRecTimer();
-    startLevelMeter();
-    log("녹음 시작");
+      try {
+        mediaRecorder = new MediaRecorder(recorderDestination.stream);
+      } catch (err) {
+        log(`녹음을 시작할 수 없습니다: ${err.message}`);
+        return;
+      }
+      mediaRecorder.ondataavailable = (event) => {
+        if (event.data.size) recordedChunks.push(event.data);
+      };
+      mediaRecorder.onerror = (event) => {
+        resetRecUi();
+        log(`녹음 오류: ${event.error?.message || "알 수 없는 오류"}`);
+      };
+      mediaRecorder.onstop = () => {
+        // 브라우저마다 녹음 형식이 다르므로(Firefox는 ogg) 실제 형식으로 저장한다.
+        const type = mediaRecorder.mimeType || "audio/webm";
+        const ext = type.includes("ogg") ? "ogg" : "webm";
+        const blob = new Blob(recordedChunks, { type });
+        if (!blob.size) {
+          log("녹음된 오디오 데이터가 없습니다.");
+          return;
+        }
+        const topLink = $("downloadMix");
+        if (topLink.href && topLink.href.startsWith("blob:")) {
+          URL.revokeObjectURL(topLink.href);
+        }
+        const url = URL.createObjectURL(blob);
+        // topbar 링크
+        topLink.href = url;
+        topLink.download = `stem-dj-mix-${Date.now()}.${ext}`;
+        topLink.hidden = false;
+        topLink.textContent = "Download mix";
+        // REC 오버레이 링크
+        const overlayLink = $("recDownload");
+        if (overlayLink) {
+          overlayLink.href = url;
+          overlayLink.download = topLink.download;
+          overlayLink.hidden = false;
+          overlayLink.textContent = `Download .${ext}`;
+        }
+        log("녹음 완료");
+      };
+      try {
+        mediaRecorder.start();
+      } catch (err) {
+        resetRecUi();
+        log(`녹음 시작 실패: ${err.message}`);
+        return;
+      }
+      $("recordBtn").textContent = "Stop";
+      $("recToggle").textContent = "Stop";
+      startRecTimer();
+      startLevelMeter();
+      log("녹음 시작");
+    } finally {
+      recordBusy = false;
+    }
   }
 
   $("recordBtn").addEventListener("click", doRecord);

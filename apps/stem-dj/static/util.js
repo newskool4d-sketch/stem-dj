@@ -2,10 +2,13 @@
 
 export const $ = (id) => document.getElementById(id);
 
+const LOG_MAX_LINES = 200;
+
 export function log(message) {
   const box = $("statusLog");
   const now = new Date().toLocaleTimeString();
-  box.textContent = `[${now}] ${message}\n` + box.textContent;
+  const lines = `[${now}] ${message}\n${box.textContent}`.split("\n");
+  box.textContent = lines.slice(0, LOG_MAX_LINES).join("\n");  // 오래된 줄은 버린다
 }
 
 export function fmtTime(seconds) {

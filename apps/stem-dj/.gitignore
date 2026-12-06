@@ -6,3 +6,5 @@ settings.json
 tools/
 .stems/
 recordings/
+.omo/
+.superpowers/
